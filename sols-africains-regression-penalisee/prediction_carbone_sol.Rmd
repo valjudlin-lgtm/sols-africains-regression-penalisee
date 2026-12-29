@@ -1,0 +1,325 @@
+---
+title: "Prédiction de la propriété du sol en Afrique"
+author: "Keevson Juldin VAL"
+date: "2026-12-14"
+output:
+  pdf_document:
+    latex_engine: xelatex
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+# Introduction
+
+Ce projet a été trouvé sur Kaggle :
+<https://www.kaggle.com/competitions/afsis-soil-properties/data>. Il
+s'agit d'un défi de prédiction des propriétés de sols africains,
+prélevés dans le cadre du projet AfSIS (*Africa Soil Information
+Service*).
+
+SOC, pH, Ca, P et Sand sont les cinq variables cibles proposées pour la
+prédiction. En ce qui nous concerne, nous chercherons :
+
+1.  à prédire le carbone organique du sol (SOC) à partir de son spectre
+    infrarouge ;
+2.  à savoir quelles longueurs d'onde peuvent être interprétées de façon
+    fiable.
+
+# Contexte
+
+Nous avons choisi délibérément de travailler sur le fichier `train.csv`
+disponible sur le site, car c'est le seul qui contient les valeurs des
+variables cibles (le fichier `test.csv` de la compétition ne les fournit
+pas). Nous construirons donc nous-mêmes un échantillon d'apprentissage
+et un échantillon de test à partir de ce fichier.
+
+Chaque ligne correspond à un sol différent. Les colonnes dont le nom
+commence par un « m » contiennent le spectre moyen infrarouge du sol :
+par exemple, la colonne `m7497.96` donne l'absorbance du sol au nombre
+d'onde 7 497,96 cm⁻¹, c'est-à-dire la part de la lumière infrarouge
+absorbée par le sol à cette fréquence. Ces colonnes sont ordonnées du
+plus grand au plus petit nombre d'onde, et deux colonnes voisines
+mesurent des fréquences très proches.
+
+Le carbone organique absorbe la lumière infrarouge à des fréquences
+caractéristiques (par exemple vers 2 920 cm⁻¹ pour les liaisons C–H).
+C'est ce qui rend possible la prédiction de SOC à partir du spectre,
+sans passer par une analyse chimique en laboratoire, longue et coûteuse.
+
+Le fichier contient aussi des variables spatiales (issues de la
+télédétection et du climat) et la variable `Depth` (sol de surface ou de
+profondeur). Nous ne les utiliserons pas : nous voulons mesurer ce que
+le spectre seul permet de prédire.
+
+Enfin, la bande d'absorption du CO₂ atmosphérique (entre 2 352,76 et 2
+379,76 cm⁻¹) sera retirée, car elle reflète l'air présent dans
+l'appareil de mesure et non la composition du sol.
+
+```{r setup, include=FALSE}
+
+##install.packages(c("data.table", "glmnet"))
+library(data.table)
+library(glmnet)
+set.seed(123)
+```
+
+## 1. Les données
+
+```{r données}
+
+
+afsis <-as.data.frame(fread("training.csv"))
+head(afsis[, 1:5],n=5 )
+dim(afsis) ## Dimension de la base de données 
+
+noms = names(afsis) # on cree une liste qui contient tous les noms des variables 
+
+spec_cols = grep("^m[0-9]", noms, value = TRUE) # On garde que les spectes
+length(spec_cols) # le nombre de valeurs d'absorbance pour chaque sol 
+
+
+nombre_onde = as.numeric(sub("m", "", spec_cols)) # on retient que la valeur du nombre d'ondes en enlevant m 
+range(nombre_onde)
+
+Y_cols = c("Ca", "P", "pH", "SOC", "Sand")
+autres = setdiff(noms, c("PIDN", spec_cols, Y_cols))
+autres ## les variables qui ne nous seront pas d'utilités
+
+summary(afsis$SOC)
+sum(is.na(afsis)) ## verification des NA dans la base de données.  
+
+```
+
+On est bien dans un probleme de grande dimension on a n = 1157 et p=
+3600, p = 3.1 x n \>\> n. Les 3 600 colonnes se répartissent en 1
+identifiant (PIDN), 3 578 absorbances, 16 autres variables (15 spatiales
+et Depth) et 5 réponses. Deja on peut comprendre que $X^\top X$, de
+taille 3 578 × 3 578, est de rang au plus 1 157. Elle n'est donc pas
+inversible, et les moindres carrés ne sont pas définis.
+
+## 2. Exploration
+
+```{r exploration}
+X = as.matrix(afsis[, spec_cols])                 # on creer une matrice contenant les covariables de n x p
+y = afsis$SOC # la variable dependante qu'on cherche a predire 
+
+## representation graphique de la distribution de SOC 
+
+hist(y, breaks = 100, main = "Distribution de SOC ", xlab = "SOC transformé")
+
+idx = sample(1:nrow(X), 10)                       # Pour montrer la difference entre les spectre de chaque sol on prnd 10 spectres au hasard. 
+matplot(nombre_onde, t(X[idx, ]), type = "l", lty = 1,
+        xlim = rev(range(nombre_onde)), # on les ordonnes du plus grand on pluspetit cme presentés ds les données 
+        xlab = "nombre d'onde (cm-1)", ylab = "absorbance",
+        main = "10 spectres tirés au hasard")      
+abline(v = c(2352.76, 2379.76), lty = 2, col = "red")   # la bande d'absorption du CO₂ atmosphérique (entre 2 352,76 et 2 379,76 cm⁻¹) qui va etre retirée
+
+cor_voisins = sapply(1:(ncol(X) - 1), function(j) cor(X[, j], X[, j + 1]))   # correlation entre les covariables voisins i i+1 
+summary(cor_voisins)                              # 
+
+cor_y = as.vector(cor(X, y))                      # (9)
+plot(nombre_onde, cor_y, type = "l", xlim = rev(range(nombre_onde)),
+     xlab = "nombre d'onde (cm-1)", ylab = "corrélation avec SOC",
+     main = "Corrélation de chaque longueur d'onde avec SOC")   #
+abline(h = 0, lty = 2)                            # reference 
+nombre_onde[which.max(abs(cor_y))]                # lequel des nombres d'ondes est tres correlée avec SOC ? 
+max(abs(cor_y))                                   # Pour savoir si une seule longeur d'onde explique deja bcp la variable Y en valeur absolue. 
+
+```
+
+Les covariables voisins sont fortement correlées entre eux, ce qui
+expliquent pourquoi les valeurs obtenues sont \~ 0.99. Ce qu'il faut retenir de tout cela c'est que la forte corrélation entre longueurs d'onde voisines rend les moindres carrés instables et la sélection du Lasso peu fiable. En revanche, elle signifie que l'information est redondante et de dimension effective plus faible, ce qui favorise la prédiction. 
+
+## 3. Trainning/Test
+```{r decoupage}
+## on va commencer par enlever les nombres d'ondes qui representes l'absobances de CO2 presentent dans l'appareil de mesure.  
+
+
+co2 = nombre_onde >= 2352.76 & nombre_onde <= 2379.76   # On supprime selon les conseils donnés. 
+sum(co2)        # nombre de covariables enlevés ?   
+
+X = X[, !co2]                                            # on considère que les colonnes differentes des variables enlevées. 
+nombre_onde = nombre_onde[!co2]                          # on le met a jour.  
+dim(X)                                                   # dimension finale de X. 
+
+n = nrow(X)                                              # nombre de lignes de la matrice finale 
+id_train = sample(1:n, size = round(0.75 * n))           # tire au hasard 75 % 
+         # des numéros de lignes, sans remise,les sols d'apprentissage 
+
+## Separation Train/ test 
+X_train = X[id_train, ];  y_train = y[id_train]          
+X_test  = X[-id_train, ]; y_test  = y[-id_train]         
+c(length(y_train), length(y_test))                      
+
+summary(y_train)                                         
+summary(y_test) 
+
+
+
+```
+IL y a environ 15 nombre d'ondes qui ont ete enlevées en raison qu'ils representes l'absorbances de l'appareil de mesure. 
+Et la dimension finale de notre matrice X n x p avec n = 1157 et p = 3563
+Apres separation des données d'observations finales en 75% pour training et 25 % test, on a donc 868 observations pour train et 289 pour test. 
+
+
+
+
+## 4. References & MCO
+
+```{r}
+rmse = function(y, pred) sqrt(mean((y-pred)**2))  # on crée une fonction pour calculer l'erreur quadratique moyenne 
+
+## On calcule aussi un rmse de reference qui nous servira de comparaison 
+## avec la formule de R^2= 1 - RMSE_mod/RMSE_ref
+rmse_ref = rmse(y_test, mean(y_train))
+rmse_ref
+
+
+fit_mco <- lm(y_train ~ X_train)
+b <- coef(fit_mco) ## R nous constuit le modèle mais il choisit au hasard 868 predicteur 
+sum(is.na(b)) ## 2696 covariables mises a NA par R 
+summary(fit_mco)$r.squared  ## R^2 est egale a 1. 
+
+
+b[is.na(b)] = 0 ## on remplace tous les NA par 0 pour la prediction 
+pred_mco = as.vector(cbind(1, X_test) %*% b) # on calcule la prediction du 
+#modèle avec les b calculés. 
+rmse_mco = rmse(y_test, pred_mco)# on calcule le rmse du modele mco
+c(reference = rmse_ref, mco = rmse_mco)   
+
+
+```
+Les resultat trouvés  sont attendus, 1.18 est la valeur de la rmse de reference qui nous dit qu'on se trompe d'environ 1,18 unité de SOC. R n'a pu estimer que 868 coefficients, et a mis les autres à NA. $X^\top X$ n'est pas inversible.
+
+Avec R² = 1 ne signifie pas que le modèle est excellent. Il signifie que le modèle a assez de liberté pour passer par tous les points. C'est du surapprentissage. 
+On a un rmse_mco	263,93 ce qiui signifie que	les moindres carrés se trompent en moyenne de 264 unités, alors que SOC varie entre −0,86 et 7,62. 
+
+Le R² de test des moindres carrés vaut 1 − (263,93/1,18)² = 1 − 224² ≈ −50 000. 
+Le modèle est environ 224 fois pire que la simple moyenne en RMSE, et 50 000 fois pire en erreur quadratique.
+
+ 
+## 5. Modèles pénalisés
+
+```{r}
+foldid = sample(rep(1:10, length.out = nrow(X_train)))   # Construction 10 groupes avec les données X_train
+
+## Validation croisées des 3 modèles de penalités. 
+
+cv_ridge = cv.glmnet(X_train, y_train, alpha = 0,   foldid = foldid)     # 
+cv_lasso = cv.glmnet(X_train, y_train, alpha = 1,   foldid = foldid)     # 
+cv_en    = cv.glmnet(X_train, y_train, alpha = 0.5, foldid = foldid) 
+
+### Representation graphique 
+par(mfrow = c(1, 3))                                                      # graphe qui represente les validations croisées de chaque methode 
+plot(cv_ridge); title("Ridge", line = 2.5)
+plot(cv_lasso); title("Lasso", line = 2.5)
+plot(cv_en);    title("Elastic net", line = 2.5)
+par(mfrow = c(1, 1))
+
+##définit une fonction qui évalue un modèle pour un λ donné s
+evaluer = function(cv, s) {                                               
+  pred = as.vector(predict(cv, newx = X_test, s = s))                     
+  r = rmse(y_test, pred)                                                  
+  c(lambda = cv[[s]],                                                     
+    RMSE   = r,
+    R2     = 1 - (r / rmse_ref)^2,                                      
+    nb_var = sum(coef(cv, s = s)[-1] != 0))                               
+}
+
+## on affiche les sorties les plus importntes. 
+res = rbind(ridge_min = evaluer(cv_ridge, "lambda.min"),                
+            ridge_1se = evaluer(cv_ridge, "lambda.1se"),
+            lasso_min = evaluer(cv_lasso, "lambda.min"),
+            lasso_1se = evaluer(cv_lasso, "lambda.1se"),
+            en_min    = evaluer(cv_en,    "lambda.min"),
+            en_1se    = evaluer(cv_en,    "lambda.1se"))
+round(res, 3)                          
+```
+
+lambda.min minimise l'erreur de validation croisée. lambda.1se est le plus grand λ dont l'erreur reste à moins d'un écart-type du minimum
+
+
+## 6. Stabilité de la sélection
+
+```{r stabilite}
+B = 100                                                     # 100 fois 
+n_tr = nrow(X_train)                                         
+freq_lasso = numeric(ncol(X_train))                         
+freq_en    = numeric(ncol(X_train))
+
+for (b in 1:B) {                                            
+  I = sample(1:n_tr, floor(n_tr / 2))                       
+  fit_l = glmnet(X_train[I, ], y_train[I], alpha = 1,   lambda = cv_lasso$lambda)   
+  fit_e = glmnet(X_train[I, ], y_train[I], alpha = 0.5, lambda = cv_en$lambda)
+  freq_lasso = freq_lasso + (coef(fit_l, s = cv_lasso$lambda.min)[-1] != 0)        
+  freq_en    = freq_en    + (coef(fit_e, s = cv_en$lambda.min)[-1] != 0)
+}
+freq_lasso = freq_lasso / B                                 
+freq_en    = freq_en / B
+
+sum(freq_lasso >= 0.8)                                      
+sum(freq_en >= 0.8)
+
+sel_lasso = which(coef(cv_lasso, s = "lambda.min")[-1] != 0)   
+summary(freq_lasso[sel_lasso])                              # résume la fréquence de ces 57 longueurs d'onde
+
+nombre_onde = as.numeric(sub("m", "", colnames(X_train)))   # un nombre d'onde par colonne de X_train
+length(nombre_onde)                                          # doit afficher 3563
+
+par(mfrow = c( 1,1))                                        
+plot(nombre_onde, freq_lasso, type = "h", xlim = rev(range(nombre_onde)),
+     ylim = c(0, 1), xlab = "nombre d'onde (cm-1)", ylab = "fréquence",
+     main = "Lasso : fréquence de sélection sur 100 sous-échantillons")
+abline(h = 0.8, col = "red", lty = 2)
+plot(nombre_onde, freq_en, type = "h", xlim = rev(range(nombre_onde)),
+     ylim = c(0, 1), xlab = "nombre d'onde (cm-1)", ylab = "fréquence",
+     main = "Elastic net : fréquence de sélection sur 100 sous-échantillons")
+abline(h = 0.8, col = "red", lty = 2)
+par(mfrow = c(1, 1))
+
+nombre_onde[freq_lasso >= 0.8]                              # 
+```
+
+
+## 7. Robustesse de la prédiction
+
+Que se passe-t-il si on perturbe les données ?
+
+
+L'objectif : refaire tout le processus (découpage, validation croisée, RMSE de test) sur 10 découpages aléatoires différents, et regarder la variabilité des RMSE.
+
+```{r robustesse}
+R = 10                                                      # 10 répétitions
+alphas = c(ridge = 0, lasso = 1, en = 0.5)                  # associe un nom à chaque valeur d'alpha
+rmse_rep = matrix(NA, R, 3, dimnames = list(NULL, names(alphas)))   # 
+
+for (r in 1:R) {                                            #
+  id = sample(1:n, round(0.75 * n))                         # 
+  foldid_r = sample(rep(1:10, length.out = length(id)))     # 
+  for (m in names(alphas)) {                                # 
+    cv = cv.glmnet(X[id, ], y[id], alpha = alphas[m], foldid = foldid_r)   # 
+    pred = as.vector(predict(cv, newx = X[-id, ], s = "lambda.min"))      # 
+    rmse_rep[r, m] = rmse(y[-id], pred)                     # 
+  }
+}
+
+round(rmse_rep, 3)                                          # affiche les 30 RMSE
+round(apply(rmse_rep, 2, mean), 3)                          # RMSE moyenne de chaque méthode
+round(apply(rmse_rep, 2, sd), 3)                            # écart-type des RMSE
+table(colnames(rmse_rep)[apply(rmse_rep, 1, which.min)])    # compte combien de fois chaque méthode a la meilleure RMSE. which.min donne la colonne du minimum de chaque ligne
+boxplot(rmse_rep, ylab = "RMSE de test", main = "RMSE sur 10 découpages")   # boîte à moustaches des RMSE par méthode
+```
+
+le lasso a lui seul en repetant 10 fois la meme experience a 7 fois eu la bonne rmse contrairemeent a l'elasticnet. 
+. Ridge est moins bon,Ridge a TOUJOURS la plus grande RMSE, de 0,03 à 0,08 de plus que le Lasso selon le découpage
+## 7. Conclusion
+L'elastic net est le meilleur compromis : il prédit aussi bien que le Lasso, et sa sélection est stable.
+
+
+
+
+
+
+
+
